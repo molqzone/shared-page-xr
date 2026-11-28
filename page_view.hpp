@@ -95,6 +95,19 @@ inline bool RuntimeLayout::Parse(const PageHeader& header, size_t mapped_bytes,
     return false;
   }
 
+  const uint32_t control_off =
+      header.header_bytes >= sizeof(PageHeader) ? header.control_offset : 0u;
+  if (control_off != 0u)
+  {
+    if (control_off % sizeof(uint32_t) != 0u ||
+        ring_end + 2 * sizeof(uint32_t) > control_off ||
+        static_cast<uint64_t>(control_off) + header.payload_size + 2 * sizeof(uint32_t) >
+            header.region_offset)
+    {
+      return false;
+    }
+  }
+
   RuntimeLayout layout{};
   layout.page_size = header.page_size;
   layout.slot_count = header.slot_count;
@@ -104,20 +117,23 @@ inline bool RuntimeLayout::Parse(const PageHeader& header, size_t mapped_bytes,
   layout.tag = header.tag;
   layout.command_magic = header.command_magic;
   layout.header_bytes = header.header_bytes;
+  layout.control_offset = control_off;
   layout.telemetry_offset = static_cast<uint32_t>(LibXR::telemetry_offset());
   layout.head_offset = static_cast<uint32_t>(ring_end);
   layout.write_state_offset = layout.head_offset + sizeof(uint32_t);
   layout.seq_offset = header.region_offset + header.payload_size + sizeof(uint32_t);
 
+  const uint32_t trailing_limit =
+      control_off != 0u ? (control_off & ~static_cast<uint32_t>(PAGE_CACHE_LINE - 1u))
+                        : header.region_offset;
   const size_t channels =
       align_up(static_cast<size_t>(ring_end) + 2 * sizeof(uint32_t), PAGE_CACHE_LINE);
   layout.channels_offset =
-      static_cast<uint32_t>(channels > header.region_offset ? header.region_offset
-                                                            : channels);
-  if (layout.channels_offset + sizeof(ChannelTableHeader) <= header.region_offset)
+      static_cast<uint32_t>(channels > trailing_limit ? trailing_limit : channels);
+  if (layout.channels_offset + sizeof(ChannelTableHeader) <= trailing_limit)
   {
     layout.channel_capacity =
-        static_cast<uint32_t>((header.region_offset - layout.channels_offset -
+        static_cast<uint32_t>((trailing_limit - layout.channels_offset -
                                sizeof(ChannelTableHeader)) /
                               sizeof(ChannelEntry));
   }
@@ -240,6 +256,12 @@ class PageView
     command_buffer_.assign(runtime_.payload_size, 0u);
     telemetry_ = TelemetryCore<Provider, Words>(addr_, runtime_, provider_);
     reference_ = ReferenceCore<Provider, Words>(addr_, runtime_, provider_);
+    if (runtime_.control_offset != 0u)
+    {
+      PageLayout ctrl_layout = runtime_;
+      ctrl_layout.region_offset = runtime_.control_offset;
+      control_ = ReferenceCore<Provider, Words>(addr_, ctrl_layout, provider_);
+    }
     valid_ = true;
   }
 
@@ -300,6 +322,16 @@ class PageView
 
   [[nodiscard]] uint32_t Seq() const { return valid_ ? reference_.Seq() : 0u; }
 
+  [[nodiscard]] bool HasControlSlot() const
+  {
+    return valid_ && runtime_.control_offset != 0u;
+  }
+
+  [[nodiscard]] uint32_t ControlSeq() const
+  {
+    return HasControlSlot() ? control_.Seq() : 0u;
+  }
+
   /**
    * @brief 写一条通用命令：8B 头 + 不透明 payload / Write a generic command.
    *
@@ -311,6 +343,30 @@ class PageView
    */
   [[nodiscard]] ErrorCode WriteCommand(uint16_t type, const void* payload,
                                        size_t payload_bytes, uint32_t* seq)
+  {
+    return WriteRegion(reference_, type, payload, payload_bytes, seq);
+  }
+
+  /** @brief 写一条控制命令到独立控制槽 / Write a command to the dedicated control slot. */
+  [[nodiscard]] ErrorCode WriteControl(uint16_t type, const void* payload,
+                                       size_t payload_bytes, uint32_t* seq)
+  {
+    if (!HasControlSlot())
+    {
+      return ErrorCode::FAILED;
+    }
+    return WriteRegion(control_, type, payload, payload_bytes, seq);
+  }
+
+  [[nodiscard]] ChannelTableView<Provider> Channels() const
+  {
+    return ChannelTableView<Provider>(addr_, runtime_, provider_);
+  }
+
+ private:
+  [[nodiscard]] ErrorCode WriteRegion(ReferenceCore<Provider, Words>& region,
+                                      uint16_t type, const void* payload,
+                                      size_t payload_bytes, uint32_t* seq)
   {
     if (!valid_ || seq == nullptr || runtime_.command_magic == 0u ||
         runtime_.payload_size < sizeof(CommandHeader))
@@ -324,7 +380,7 @@ class PageView
     }
 
     std::fill(command_buffer_.begin(), command_buffer_.end(), 0u);
-    const uint32_t predicted = reference_.Seq() + 1u;
+    const uint32_t predicted = region.Seq() + 1u;
     auto* header = reinterpret_cast<CommandHeader*>(command_buffer_.data());
     header->magic = runtime_.command_magic;
     header->type = type;
@@ -334,7 +390,7 @@ class PageView
       std::memcpy(command_buffer_.data() + sizeof(CommandHeader), payload, payload_bytes);
     }
 
-    const uint32_t written = reference_.Write(command_buffer_.data());
+    const uint32_t written = region.Write(command_buffer_.data());
     if (written == 0u)
     {
       return ErrorCode::BUSY;
@@ -343,12 +399,6 @@ class PageView
     return ErrorCode::OK;
   }
 
-  [[nodiscard]] ChannelTableView<Provider> Channels() const
-  {
-    return ChannelTableView<Provider>(addr_, runtime_, provider_);
-  }
-
- private:
   uint8_t* addr_ = nullptr;
   size_t mapped_ = 0;
   PageHeader header_ = {};
@@ -357,6 +407,7 @@ class PageView
   std::vector<uint8_t> command_buffer_{};
   TelemetryCore<Provider, Words> telemetry_{};
   ReferenceCore<Provider, Words> reference_{};
+  ReferenceCore<Provider, Words> control_{};
   [[no_unique_address]] Provider provider_{};
 };
 

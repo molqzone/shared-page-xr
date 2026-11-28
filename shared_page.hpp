@@ -81,14 +81,17 @@ struct PageHeader
   uint32_t tag;
   uint32_t command_magic;
   uint32_t header_bytes;
+  uint32_t control_offset;
 };
 
-static_assert(sizeof(PageHeader) == 36, "PageHeader layout pinned");
+static_assert(sizeof(PageHeader) == 40, "PageHeader layout pinned");
 static_assert(offsetof(PageHeader, tag) == 24, "PageHeader layout pinned");
 static_assert(offsetof(PageHeader, command_magic) == 28,
               "the command magic lives in the header's first cache line");
 static_assert(offsetof(PageHeader, header_bytes) == 32,
               "the header describes its own length");
+static_assert(offsetof(PageHeader, control_offset) == 36,
+              "control_offset lives in the header's first cache line");
 
 /** @brief 命令槽的通用 8B 头 / The generic 8-byte header of a command slot.
  *
@@ -283,6 +286,9 @@ struct PageLayout
   /// `sizeof(PageHeader)`, so a reader that only knows the magic can still find
   /// where the ring starts instead of hardcoding this build's header length.
   uint32_t header_bytes = 0;
+  /// Offset of the separate control command region, or 0 when the page uses a
+  /// single command region.
+  uint32_t control_offset = 0;
 };
 
 
@@ -331,6 +337,8 @@ struct PageLayout
   layout->tag = header.tag;
   layout->command_magic = header.command_magic;
   layout->header_bytes = header.header_bytes;
+  layout->control_offset =
+      header.header_bytes >= sizeof(PageHeader) ? header.control_offset : 0u;
   return PageOpenStatus::OK;
 }
 
@@ -427,7 +435,33 @@ inline constexpr uint32_t FormatCommandMagic()
     return 0u;
   }
 }
+template <typename F>
+inline constexpr bool FormatControlSlot()
+{
+  if constexpr (requires { F::CONTROL_SLOT; })
+  {
+    return static_cast<bool>(F::CONTROL_SLOT);
+  }
+  else
+  {
+    return false;
+  }
+}
 }  // namespace detail
+
+/// @brief In-page control slot offset (one cache line ahead of `region_offset`), or 0.
+template <PageFormat F, PagePod P>
+inline constexpr size_t control_offset()
+{
+  if constexpr (detail::FormatControlSlot<F>())
+  {
+    return region_offset<F, P>() - PAGE_CACHE_LINE;
+  }
+  else
+  {
+    return 0u;
+  }
+}
 
 /** @brief Compute and validate the layout of `SharedPage<F, T, P, TAG>`. */
 template <PageFormat F, PagePod T, PagePod P, uint32_t TAG = 0>
@@ -465,6 +499,20 @@ constexpr PageLayout make_page_layout()
   static_assert((telemetry_offset() + sizeof(T) * F::SLOT_COUNT) % PAGE_CACHE_LINE == 0,
                 "the ring must end on a cache line so head/write_state start their "
                 "own line, isolated from the product area that follows");
+  if constexpr (detail::FormatControlSlot<F>())
+  {
+    static_assert(region_offset<F, P>() >= PAGE_CACHE_LINE,
+                  "control slot requires a preceding cache line");
+    static_assert(control_offset<F, P>() % sizeof(uint32_t) == 0,
+                  "the control region must start 4-byte aligned inside the page");
+    static_assert(telemetry_offset() + sizeof(Ring) <= control_offset<F, P>(),
+                  "the telemetry ring and the control region must not overlap");
+    static_assert(control_offset<F, P>() + sizeof(Region<P>) <= region_offset<F, P>(),
+                  "the control region and the stream region must not overlap");
+    static_assert((control_offset<F, P>() / PAGE_CACHE_LINE) !=
+                      (region_offset<F, P>() / PAGE_CACHE_LINE),
+                  "the control and stream regions must sit on distinct cache lines");
+  }
 
   return PageLayout{static_cast<uint32_t>(F::PAGE_SIZE),
                     F::SLOT_COUNT,
@@ -473,7 +521,8 @@ constexpr PageLayout make_page_layout()
                     static_cast<uint32_t>(region_offset<F, P>()),
                     TAG,
                     detail::FormatCommandMagic<F>(),
-                    static_cast<uint32_t>(sizeof(PageHeader))};
+                    static_cast<uint32_t>(sizeof(PageHeader)),
+                    static_cast<uint32_t>(control_offset<F, P>())};
 }
 
 
@@ -499,7 +548,11 @@ inline constexpr size_t channel_offset(const PageLayout& layout)
 template <uint32_t CAPACITY>
 inline constexpr bool channel_table_fits(const PageLayout& layout)
 {
-  return channel_offset(layout) + sizeof(ChannelTable<CAPACITY>) <= layout.region_offset;
+  const size_t limit =
+      layout.control_offset != 0u
+          ? (static_cast<size_t>(layout.control_offset) & ~(PAGE_CACHE_LINE - 1))
+          : layout.region_offset;
+  return channel_offset(layout) + sizeof(ChannelTable<CAPACITY>) <= limit;
 }
 
 /** @brief 一次访问想让谁看见 / Who one access must become visible to.
@@ -1205,6 +1258,15 @@ class SharedPage : public Topic
   [[nodiscard]] Reference<P, Provider> Region() const
   {
     return Reference<P, Provider>(Data(), Layout(), core_.Coherence());
+  }
+
+  /// @brief Return the separate control-command region view (valid when `CONTROL_SLOT` is enabled).
+  [[nodiscard]] Reference<P, Provider> ControlRegion() const
+  {
+    PageLayout ctrl_layout = Layout();
+    ctrl_layout.region_offset = ctrl_layout.control_offset;
+    return Reference<P, Provider>(ctrl_layout.control_offset != 0u ? Data() : nullptr,
+                                  ctrl_layout, core_.Coherence());
   }
 
   /// @brief Return the name-service view for a table of `CAPACITY` entries.

@@ -406,7 +406,8 @@ PageMagicStatus PageCore<Provider, Words>::Check() const
           header->payload_size == layout_.payload_size &&
           header->region_offset == layout_.region_offset && header->tag == layout_.tag &&
           header->command_magic == layout_.command_magic &&
-          header->header_bytes == layout_.header_bytes;
+          header->header_bytes == layout_.header_bytes &&
+          header->control_offset == layout_.control_offset;
       return matches ? PageMagicStatus::FORMATTED : PageMagicStatus::MISMATCH;
     }
   }
@@ -480,6 +481,7 @@ void PageCore<Provider, Words>::Format()
   header->tag = layout_.tag;
   header->command_magic = layout_.command_magic;
   header->header_bytes = layout_.header_bytes;
+  header->control_offset = layout_.control_offset;
   header->magic = PAGE_MAGIC;
 
   // 为什么是 WRITE_SYNC 而不是 WRITE：`Format()` 是页上唯一一次"写完马上就会被读回"
@@ -549,6 +551,22 @@ void PageCore<Provider, Words>::ClearHistory()
   Words::Store(region_seq, 0, std::memory_order_release);
   Words::Store(region_state, 0, std::memory_order_release);
   Words::Store(telemetry_state, 0, std::memory_order_release);
+
+  if (layout_.control_offset != 0u)
+  {
+    auto* control_state = reinterpret_cast<std::atomic<uint32_t>*>(
+        page_ + layout_.control_offset + layout_.payload_size);
+    auto* control_seq = reinterpret_cast<std::atomic<uint32_t>*>(
+        page_ + layout_.control_offset + layout_.payload_size + sizeof(uint32_t));
+    AccessWindow<Provider> control_counters(provider_, control_state,
+                                            2 * sizeof(uint32_t),
+                                            AccessIntent::EXCHANGE);
+    if (Words::Claim(control_state, std::memory_order_acquire))
+    {
+      Words::Store(control_seq, 0, std::memory_order_release);
+      Words::Store(control_state, 0, std::memory_order_release);
+    }
+  }
 }
 
 template <Coherent Provider, typename Words>
@@ -575,5 +593,14 @@ void PageCore<Provider, Words>::RecoverStaleClaims()
                             AccessIntent::EXCHANGE);
   Words::Store(telemetry_state, 0, std::memory_order_release);
   Words::Store(region_state, 0, std::memory_order_release);
+
+  if (layout_.control_offset != 0u)
+  {
+    auto* control_state = reinterpret_cast<std::atomic<uint32_t>*>(
+        page_ + layout_.control_offset + layout_.payload_size);
+    AccessWindow<Provider> control_claim(provider_, control_state, sizeof(uint32_t),
+                                         AccessIntent::EXCHANGE);
+    Words::Store(control_state, 0, std::memory_order_release);
+  }
 }
 }  // namespace LibXR

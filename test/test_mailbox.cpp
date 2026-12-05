@@ -44,6 +44,9 @@ struct Recorder
   int callbacks = 0;
   uint32_t last_timeout = 0;
   uint32_t last_channel = 0xFFFFFFFFu;
+  uint32_t scripted_channels[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+  int scripted_count = 0;
+  int wait_index = 0;
 };
 
 Recorder rec;
@@ -54,7 +57,14 @@ ErrorCode RecWait(void*, uint32_t timeout_ms, uint32_t* channel)
   rec.last_timeout = timeout_ms;
   if (channel != nullptr)
   {
-    *channel = rec.last_channel;
+    if (rec.scripted_count > 0 && rec.wait_index < rec.scripted_count)
+    {
+      *channel = rec.scripted_channels[rec.wait_index++];
+    }
+    else
+    {
+      *channel = rec.last_channel;
+    }
   }
   return ErrorCode::OK;
 }
@@ -148,6 +158,36 @@ int main()
   /* 5. channel 为 nullptr 时不写越界内存。A null channel pointer is not written. */
   TEST_ASSERT(mbox.Wait(0u, nullptr) == ErrorCode::OK);
   TEST_ASSERT(rec.last_timeout == 0u);
+
+  /* 6. Channel::Wait 忽略其他通道并保留其 pending 通知。 */
+  rec.scripted_channels[0] = 2u;
+  rec.scripted_channels[1] = 1u;
+  rec.scripted_count = 2;
+  rec.wait_index = 0;
+  const int waits_before = rec.waits;
+  TEST_ASSERT(ch1.Wait(100u) == ErrorCode::OK);
+  TEST_ASSERT(rec.waits == waits_before + 2);
+  const int waits_after = rec.waits;
+  TEST_ASSERT(ch2.Wait(0u) == ErrorCode::OK);
+  TEST_ASSERT(rec.waits == waits_after);
+
+  /* 7. Wait(0) 仍执行一次底层非阻塞轮询。 */
+  rec.scripted_count = 0;
+  rec.last_channel = 1u;
+  const int waits_before_poll = rec.waits;
+  TEST_ASSERT(ch1.Wait(0u) == ErrorCode::OK);
+  TEST_ASSERT(rec.waits == waits_before_poll + 1);
+
+  /* 8. Reply 清除 pending，后续轮询不会看到已回执通知。 */
+  rec.scripted_count = 0;
+  rec.last_channel = 2u;
+  std::uint32_t ignored = 0;
+  TEST_ASSERT(mbox.Wait(0u, &ignored) == ErrorCode::OK);
+  ch2.Reply(0u);
+  rec.last_channel = 0u;
+  const int waits_before_reply_poll = rec.waits;
+  TEST_ASSERT(ch2.Wait(0u) == ErrorCode::TIMEOUT);
+  TEST_ASSERT(rec.waits == waits_before_reply_poll + 1);
 
   return 0;
 }

@@ -1,8 +1,10 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 
 #include "libxr_def.hpp"
+#include "timebase.hpp"
 
 namespace LibXR
 {
@@ -167,7 +169,13 @@ class Mailbox
   ///        `channel` and must be answered with Reply().
   [[nodiscard]] ErrorCode Wait(uint32_t timeout_ms, uint32_t* channel) const
   {
-    return wait_(context_, timeout_ms, channel);
+    const ErrorCode result = wait_(context_, timeout_ms, channel);
+    if (result == ErrorCode::OK && channel != nullptr && *channel < channel_count_ &&
+        *channel < 32u)
+    {
+      pending_mask_.fetch_or(std::uint32_t{1u} << *channel, std::memory_order_release);
+    }
+    return result;
   }
 
   /// @brief 在 channel 上叫醒对端。Wake the peer on `channel`.
@@ -177,6 +185,11 @@ class Mailbox
   ///        request on `channel`.
   void Reply(uint32_t channel, uint32_t result) const
   {
+    if (channel < 32u)
+    {
+      pending_mask_.fetch_and(~(std::uint32_t{1u} << channel),
+                              std::memory_order_release);
+    }
     reply_(context_, channel, result);
   }
 
@@ -211,6 +224,17 @@ class Mailbox
   Channel* channels_;
   uint32_t channel_count_;
   void* context_;
+  mutable std::atomic<std::uint32_t> pending_mask_{0u};
+
+  [[nodiscard]] bool TakePending(uint32_t channel) const
+  {
+    if (channel >= 32u)
+    {
+      return false;
+    }
+    const std::uint32_t bit = std::uint32_t{1u} << channel;
+    return (pending_mask_.fetch_and(~bit, std::memory_order_acquire) & bit) != 0u;
+  }
 };
 
 // ---- Mailbox::Channel ------------------------------------------------------
@@ -276,13 +300,48 @@ class Mailbox::Channel
 
 inline ErrorCode Mailbox::Channel::Wait(uint32_t timeout_ms) const
 {
-  uint32_t channel = 0;
-  const ErrorCode result = mailbox_->Wait(timeout_ms, &channel);
-  if (result != ErrorCode::OK)
+  if (mailbox_->TakePending(id_))
   {
-    return result;
+    return ErrorCode::OK;
   }
-  return channel == id_ ? ErrorCode::OK : ErrorCode::TIMEOUT;
+  if (timeout_ms == 0u)
+  {
+    std::uint32_t channel = 0;
+    const ErrorCode result = mailbox_->Wait(0u, &channel);
+    if (result != ErrorCode::OK)
+    {
+      return result;
+    }
+    return mailbox_->TakePending(id_) ? ErrorCode::OK : ErrorCode::TIMEOUT;
+  }
+
+  const bool forever = timeout_ms == UINT32_MAX;
+  const std::uint64_t started_ms = Timebase::GetMilliseconds();
+  const std::uint64_t deadline_ms = started_ms + timeout_ms;
+  for (;;)
+  {
+    std::uint32_t wait_ms = timeout_ms;
+    if (!forever)
+    {
+      const std::uint64_t now_ms = Timebase::GetMilliseconds();
+      if (now_ms >= deadline_ms)
+      {
+        return ErrorCode::TIMEOUT;
+      }
+      wait_ms = static_cast<std::uint32_t>(deadline_ms - now_ms);
+    }
+
+    std::uint32_t channel = 0;
+    const ErrorCode result = mailbox_->Wait(wait_ms, &channel);
+    if (result != ErrorCode::OK)
+    {
+      return result;
+    }
+    if (mailbox_->TakePending(id_))
+    {
+      return ErrorCode::OK;
+    }
+  }
 }
 
 inline void Mailbox::Channel::Signal() const { mailbox_->Signal(id_); }

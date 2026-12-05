@@ -320,7 +320,8 @@ ErrorCode ReferenceCore<Provider, Words>::Read(void* out, uint32_t* seq, uint32_
 }
 
 template <Coherent Provider, typename Words>
-uint32_t ReferenceCore<Provider, Words>::Write(const void* payload)
+uint32_t ReferenceCore<Provider, Words>::WriteWithSeq(
+    const void* payload, void (*patch_header)(void* payload, uint32_t next_seq))
 {
   if (payload_ == nullptr || state_ == nullptr || seq_ == nullptr || payload == nullptr)
   {
@@ -347,10 +348,20 @@ uint32_t ReferenceCore<Provider, Words>::Write(const void* payload)
     AccessWindow<Provider> payload_window(provider_, payload_, payload_size_,
                                 AccessIntent::WRITE);
     detail::CopyWords(payload_, payload, payload_size_);
+    if (patch_header != nullptr)
+    {
+      patch_header(payload_, next);
+    }
   }
   Words::Store(seq_, next, std::memory_order_release);
   Words::Store(state_, 0, std::memory_order_release);
   return next;
+}
+
+template <Coherent Provider, typename Words>
+uint32_t ReferenceCore<Provider, Words>::Write(const void* payload)
+{
+  return WriteWithSeq(payload, nullptr);
 }
 
 template <Coherent Provider, typename Words>
@@ -511,6 +522,47 @@ void PageCore<Provider, Words>::Format()
   // the local copy afterwards".
 }
 
+namespace detail
+{
+inline std::atomic<uint32_t>* RegionStatePtr(uint8_t* page, uint32_t region_offset,
+                                             uint32_t payload_size)
+{
+  return reinterpret_cast<std::atomic<uint32_t>*>(page + region_offset + payload_size);
+}
+
+inline std::atomic<uint32_t>* RegionSeqPtr(uint8_t* page, uint32_t region_offset,
+                                           uint32_t payload_size)
+{
+  return reinterpret_cast<std::atomic<uint32_t>*>(
+      page + region_offset + payload_size + sizeof(uint32_t));
+}
+
+template <Coherent Provider, typename Words>
+void ClearRegionCounters(const Provider& provider, uint8_t* page,
+                         uint32_t region_offset, uint32_t payload_size)
+{
+  auto* state = RegionStatePtr(page, region_offset, payload_size);
+  auto* seq = RegionSeqPtr(page, region_offset, payload_size);
+  AccessWindow<Provider> counters(provider, state, 2 * sizeof(uint32_t),
+                                  AccessIntent::EXCHANGE);
+  if (Words::Claim(state, std::memory_order_acquire))
+  {
+    Words::Store(seq, 0, std::memory_order_release);
+    Words::Store(state, 0, std::memory_order_release);
+  }
+}
+
+template <Coherent Provider, typename Words>
+void RecoverRegionClaim(const Provider& provider, uint8_t* page,
+                        uint32_t region_offset, uint32_t payload_size)
+{
+  auto* state = RegionStatePtr(page, region_offset, payload_size);
+  AccessWindow<Provider> claim(provider, state, sizeof(uint32_t),
+                               AccessIntent::EXCHANGE);
+  Words::Store(state, 0, std::memory_order_release);
+}
+}  // namespace detail
+
 template <Coherent Provider, typename Words>
 void PageCore<Provider, Words>::ClearHistory()
 {
@@ -525,10 +577,10 @@ void PageCore<Provider, Words>::ClearHistory()
   auto* telemetry_state =
       reinterpret_cast<std::atomic<uint32_t>*>(reinterpret_cast<uint8_t*>(head) +
                                                sizeof(uint32_t));
-  auto* region_state = reinterpret_cast<std::atomic<uint32_t>*>(
-      page_ + layout_.region_offset + layout_.payload_size);
-  auto* region_seq = reinterpret_cast<std::atomic<uint32_t>*>(
-      page_ + layout_.region_offset + layout_.payload_size + sizeof(uint32_t));
+  auto* region_state =
+      detail::RegionStatePtr(page_, layout_.region_offset, layout_.payload_size);
+  auto* region_seq =
+      detail::RegionSeqPtr(page_, layout_.region_offset, layout_.payload_size);
 
   // 两条缓存行覆盖所有被改的计数：head 与遥测 state 相邻，区域 state 与 seq 相邻。
   // Two lines cover every counter touched: head is adjacent to the telemetry state,
@@ -554,18 +606,8 @@ void PageCore<Provider, Words>::ClearHistory()
 
   if (layout_.control_offset != 0u)
   {
-    auto* control_state = reinterpret_cast<std::atomic<uint32_t>*>(
-        page_ + layout_.control_offset + layout_.payload_size);
-    auto* control_seq = reinterpret_cast<std::atomic<uint32_t>*>(
-        page_ + layout_.control_offset + layout_.payload_size + sizeof(uint32_t));
-    AccessWindow<Provider> control_counters(provider_, control_state,
-                                            2 * sizeof(uint32_t),
-                                            AccessIntent::EXCHANGE);
-    if (Words::Claim(control_state, std::memory_order_acquire))
-    {
-      Words::Store(control_seq, 0, std::memory_order_release);
-      Words::Store(control_state, 0, std::memory_order_release);
-    }
+    detail::ClearRegionCounters<Provider, Words>(
+        provider_, page_, layout_.control_offset, layout_.payload_size);
   }
 }
 
@@ -580,8 +622,6 @@ void PageCore<Provider, Words>::RecoverStaleClaims()
   auto* telemetry_state = reinterpret_cast<std::atomic<uint32_t>*>(
       page_ + telemetry_offset() +
       static_cast<size_t>(layout_.sample_size) * layout_.slot_count + sizeof(uint32_t));
-  auto* region_state = reinterpret_cast<std::atomic<uint32_t>*>(
-      page_ + layout_.region_offset + layout_.payload_size);
   // EXCHANGE：先丢掉可能过期的本地行（同一行里还有对端写的 payload/seq），再清
   // claim 并推回——否则会把旧 payload 写回内存，盖掉对端刚写的新值。
   // EXCHANGE drops a possibly stale local line first (the same line also carries
@@ -589,18 +629,14 @@ void PageCore<Provider, Words>::RecoverStaleClaims()
   // store+clean would write the stale payload back over the peer's fresh value.
   AccessWindow<Provider> telemetry_claim(provider_, telemetry_state, sizeof(uint32_t),
                                AccessIntent::EXCHANGE);
-  AccessWindow<Provider> region_claim(provider_, region_state, sizeof(uint32_t),
-                            AccessIntent::EXCHANGE);
   Words::Store(telemetry_state, 0, std::memory_order_release);
-  Words::Store(region_state, 0, std::memory_order_release);
+  detail::RecoverRegionClaim<Provider, Words>(
+      provider_, page_, layout_.region_offset, layout_.payload_size);
 
   if (layout_.control_offset != 0u)
   {
-    auto* control_state = reinterpret_cast<std::atomic<uint32_t>*>(
-        page_ + layout_.control_offset + layout_.payload_size);
-    AccessWindow<Provider> control_claim(provider_, control_state, sizeof(uint32_t),
-                                         AccessIntent::EXCHANGE);
-    Words::Store(control_state, 0, std::memory_order_release);
+    detail::RecoverRegionClaim<Provider, Words>(
+        provider_, page_, layout_.control_offset, layout_.payload_size);
   }
 }
 }  // namespace LibXR

@@ -20,7 +20,14 @@ int main()
   TEST_ASSERT(!mailbox.Ready());
 
   uint32_t reply = 0;
-  TEST_ASSERT(mailbox.SendWait(1u, 10u, &reply) == LibXR::ErrorCode::FAILED);
-  TEST_ASSERT(mailbox.SendWait(1u, 10u, nullptr) == LibXR::ErrorCode::FAILED);
+  TEST_ASSERT(mailbox.SendWait(1u, 10u, &reply, LibXR::CmdquMailbox::VISION_CMD) ==
+              LibXR::ErrorCode::FAILED);
+  TEST_ASSERT(mailbox.SendWait(1u, 10u, nullptr, LibXR::CmdquMailbox::VISION_CMD) ==
+              LibXR::ErrorCode::FAILED);
+  TEST_ASSERT(mailbox.SendWait(1u, 10u, &reply, LibXR::CmdquMailbox::CONTROL_CMD) ==
+              LibXR::ErrorCode::FAILED);
+  TEST_ASSERT(LibXR::CmdquMailbox::VISION_CMD == 0x7fu);
+  TEST_ASSERT(LibXR::CmdquMailbox::CONTROL_CMD == 0x7eu);
+  (void)mailbox.View();
   return 0;
 }

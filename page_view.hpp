@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #include "shared_page.hpp"
@@ -253,7 +254,6 @@ class PageView
       return;
     }
 
-    command_buffer_.assign(runtime_.payload_size, 0u);
     telemetry_ = TelemetryCore<Provider, Words>(addr_, runtime_, provider_);
     reference_ = ReferenceCore<Provider, Words>(addr_, runtime_, provider_);
     if (runtime_.control_offset != 0u)
@@ -379,24 +379,34 @@ class PageView
       return ErrorCode::FAILED;
     }
 
-    std::fill(command_buffer_.begin(), command_buffer_.end(), 0u);
-    const uint32_t predicted = region.Seq() + 1u;
-    auto* header = reinterpret_cast<CommandHeader*>(command_buffer_.data());
+    std::vector<uint8_t> command_buffer(runtime_.payload_size, 0u);
+    auto* header = reinterpret_cast<CommandHeader*>(command_buffer.data());
     header->magic = runtime_.command_magic;
     header->type = type;
-    header->seq = static_cast<uint16_t>(predicted);
+    header->seq = 0u;
     if (payload_bytes != 0u)
     {
-      std::memcpy(command_buffer_.data() + sizeof(CommandHeader), payload, payload_bytes);
+      std::memcpy(command_buffer.data() + sizeof(CommandHeader), payload, payload_bytes);
     }
 
-    const uint32_t written = region.Write(command_buffer_.data());
-    if (written == 0u)
+    void (*patch_seq)(void*, uint32_t) = [](void* dst, uint32_t next_seq) {
+      const uint16_t wire_seq = static_cast<uint16_t>(next_seq);
+      std::memcpy(static_cast<uint8_t*>(dst) + offsetof(CommandHeader, seq),
+                  &wire_seq, sizeof(wire_seq));
+    };
+
+    for (uint32_t attempt = 0; attempt < 8u; ++attempt)
     {
-      return ErrorCode::BUSY;
+      const uint32_t written =
+          region.WriteWithSeq(command_buffer.data(), patch_seq);
+      if (written != 0u)
+      {
+        *seq = written;
+        return ErrorCode::OK;
+      }
+      std::this_thread::yield();
     }
-    *seq = written;
-    return ErrorCode::OK;
+    return ErrorCode::BUSY;
   }
 
   uint8_t* addr_ = nullptr;
@@ -404,7 +414,6 @@ class PageView
   PageHeader header_ = {};
   RuntimeLayout runtime_ = {};
   bool valid_ = false;
-  std::vector<uint8_t> command_buffer_{};
   TelemetryCore<Provider, Words> telemetry_{};
   ReferenceCore<Provider, Words> reference_{};
   ReferenceCore<Provider, Words> control_{};

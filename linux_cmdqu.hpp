@@ -11,10 +11,14 @@
 
 namespace LibXR
 {
-/** @brief Linux cmdqu mailbox: one channel, WAIT_EVENT/SEND_WAIT kept private. */
+/** @brief Linux cmdqu mailbox: one receive channel, explicit send command ID. */
 class CmdquMailbox final
 {
  public:
+  static constexpr uint8_t VISION_CMD = 0x7fu;
+  static constexpr uint8_t CONTROL_CMD = 0x7eu;
+  static constexpr uint8_t NOTIFY_CMD = VISION_CMD;
+
   explicit CmdquMailbox(const char* device = "/dev/cvi-rtos-cmdqu")
       : fd_(::open(device, O_RDWR | O_CLOEXEC)),
         mailbox_(&Wait, &Signal, &Reply, nullptr, nullptr, channels_, 1u, this)
@@ -50,7 +54,7 @@ class CmdquMailbox final
   /// `Mailbox`'s `Wait`/`Reply` cover only the receive direction, so initiation is a
   /// separate verb.
   [[nodiscard]] ErrorCode SendWait(uint32_t seq, uint32_t timeout_ms,
-                                   uint32_t* result);
+                                   uint32_t* result, uint8_t cmd_id);
 
  private:
   struct EventWait
@@ -68,7 +72,6 @@ class CmdquMailbox final
   } __attribute__((packed));
 
   static constexpr uint8_t IP_SYSTEM = 6u;
-  static constexpr uint8_t NOTIFY_CMD = 0x7fu;
   static constexpr uint8_t NOTIFY_BLOCK = 1u;
   static_assert(sizeof(EventWait) == 8u, "WAIT_EVENT argument is 8 bytes");
   static_assert(sizeof(Cmdqu) == 8u, "cmdqu slot is 8 bytes");
@@ -137,7 +140,7 @@ class CmdquMailbox final
 };
 
 inline ErrorCode CmdquMailbox::SendWait(uint32_t seq, uint32_t timeout_ms,
-                                        uint32_t* result)
+                                        uint32_t* result, uint8_t cmd_id)
 {
   if (fd_ < 0 || result == nullptr)
   {
@@ -145,7 +148,7 @@ inline ErrorCode CmdquMailbox::SendWait(uint32_t seq, uint32_t timeout_ms,
   }
 
   Cmdqu command{IP_SYSTEM,
-                static_cast<uint8_t>(NOTIFY_CMD | (NOTIFY_BLOCK << 7)),
+                static_cast<uint8_t>((cmd_id & 0x7fu) | (NOTIFY_BLOCK << 7)),
                 static_cast<uint16_t>(timeout_ms > 0xFFFFu ? 0xFFFFu : timeout_ms),
                 seq};
   if (::ioctl(fd_, IOCTL_SEND_WAIT, &command) < 0)

@@ -987,6 +987,8 @@ class ReferenceCore
 
   [[nodiscard]] ErrorCode Read(void* out, uint32_t* seq, uint32_t retries) const;
   uint32_t Write(const void* payload);
+  uint32_t WriteWithSeq(const void* payload,
+                        void (*patch_header)(void* payload, uint32_t next_seq));
   [[nodiscard]] uint32_t Seq() const;
   [[nodiscard]] const void* Raw() const;
 
@@ -1243,30 +1245,30 @@ class SharedPage : public Topic
   void RecoverStaleClaims() { core_.RecoverStaleClaims(); }
 
   /// @brief Return the telemetry writer view.
-  [[nodiscard]] Telemetry<T, Provider> TelemetryWriter() const
+  [[nodiscard]] Telemetry<T, Provider, Words> TelemetryWriter() const
   {
-    return Telemetry<T, Provider>(Data(), Layout(), core_.Coherence());
+    return Telemetry<T, Provider, Words>(Data(), Layout(), core_.Coherence());
   }
 
   /// @brief Return the telemetry reader view.
-  [[nodiscard]] Telemetry<T, Provider> TelemetryReader() const
+  [[nodiscard]] Telemetry<T, Provider, Words> TelemetryReader() const
   {
     return TelemetryWriter();
   }
 
   /// @brief Return the region view.
-  [[nodiscard]] Reference<P, Provider> Region() const
+  [[nodiscard]] Reference<P, Provider, Words> Region() const
   {
-    return Reference<P, Provider>(Data(), Layout(), core_.Coherence());
+    return Reference<P, Provider, Words>(Data(), Layout(), core_.Coherence());
   }
 
   /// @brief Return the separate control-command region view (valid when `CONTROL_SLOT` is enabled).
-  [[nodiscard]] Reference<P, Provider> ControlRegion() const
+  [[nodiscard]] Reference<P, Provider, Words> ControlRegion() const
   {
     PageLayout ctrl_layout = Layout();
     ctrl_layout.region_offset = ctrl_layout.control_offset;
-    return Reference<P, Provider>(ctrl_layout.control_offset != 0u ? Data() : nullptr,
-                                  ctrl_layout, core_.Coherence());
+    return Reference<P, Provider, Words>(ctrl_layout.control_offset != 0u ? Data() : nullptr,
+                                         ctrl_layout, core_.Coherence());
   }
 
   /// @brief Return the name-service view for a table of `CAPACITY` entries.

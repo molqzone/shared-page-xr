@@ -13,9 +13,13 @@
  */
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
+#include <set>
+#include <thread>
 
 #include "page_view.hpp"
 #include "sample.hpp"
@@ -185,6 +189,62 @@ void TestStates()
   }
 }
 
+void TestConcurrentWriteSeq()
+{
+  Storage storage{};
+  TestPage page(storage.data(), NoCoherence{});
+  page.Format();
+
+  TestView view(storage.data(), storage.size());
+  TEST_ASSERT(view.Check() == PageMagicStatus::FORMATTED);
+  std::atomic<bool> stop{false};
+  std::mutex seq_mutex;
+  std::set<std::uint32_t> written_seqs;
+  auto writer = [&](std::uint16_t type) {
+    const std::uint8_t payload[4] = {0x11u, 0x22u, 0x33u, 0x44u};
+    for (int i = 0; i < 200; ++i)
+    {
+      std::uint32_t seq = 0;
+      const ErrorCode code = view.WriteCommand(type, payload, sizeof(payload), &seq);
+      TEST_ASSERT(code == ErrorCode::OK || code == ErrorCode::BUSY);
+      if (code == ErrorCode::OK)
+      {
+        std::lock_guard<std::mutex> lock(seq_mutex);
+        TEST_ASSERT(written_seqs.insert(seq).second);
+      }
+    }
+  };
+
+  std::thread t1(writer, 1u);
+  std::thread t2(writer, 2u);
+  std::thread reader([&]() {
+    while (!stop.load(std::memory_order_acquire))
+    {
+      CommandPayload cmd{};
+      std::uint32_t observed = 0;
+      if (page.Region().Read(&cmd, &observed) == ErrorCode::OK && observed != 0u)
+      {
+        TEST_ASSERT(cmd.seq == static_cast<std::uint16_t>(observed));
+      }
+    }
+  });
+  t1.join();
+  t2.join();
+  stop.store(true, std::memory_order_release);
+  reader.join();
+
+  CommandPayload final_cmd{};
+  std::uint32_t final_seq = 0;
+  TEST_ASSERT(page.Region().Read(&final_cmd, &final_seq) == ErrorCode::OK);
+  TEST_ASSERT(final_seq > 0u);
+  TEST_ASSERT(final_cmd.seq == static_cast<std::uint16_t>(final_seq));
+  TEST_ASSERT(written_seqs.size() == final_seq);
+  for (std::uint32_t seq = 1u; seq <= final_seq; ++seq)
+  {
+    TEST_ASSERT(written_seqs.count(seq) == 1u);
+  }
+}
+
 }  // namespace
 
 int main()
@@ -193,5 +253,6 @@ int main()
   TestChannels();
   TestWriteCommand();
   TestStates();
+  TestConcurrentWriteSeq();
   return 0;
 }

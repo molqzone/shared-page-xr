@@ -107,7 +107,7 @@ struct FakeMailbox
 /// @brief 取假外设的 0 号通道；存储由调用方给，避免测试之间共享状态。
 ///        Take channel 0 of the fake peripheral; the caller owns the storage so no
 ///        state leaks between tests.
-LibXR::Mailbox::Channel MakeFakeMailbox(FakeMailbox& storage)
+const LibXR::Mailbox::Channel& MakeFakeMailbox(FakeMailbox& storage)
 {
   return storage.mailbox.GetChannel(0u);
 }

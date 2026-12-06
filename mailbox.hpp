@@ -173,7 +173,8 @@ class Mailbox
     if (result == ErrorCode::OK && channel != nullptr && *channel < channel_count_ &&
         *channel < 32u)
     {
-      pending_mask_.fetch_or(std::uint32_t{1u} << *channel, std::memory_order_release);
+      FetchOrPending(&pending_mask_, std::uint32_t{1u} << *channel,
+                     std::memory_order_release);
     }
     return result;
   }
@@ -187,8 +188,8 @@ class Mailbox
   {
     if (channel < 32u)
     {
-      pending_mask_.fetch_and(~(std::uint32_t{1u} << channel),
-                              std::memory_order_release);
+      FetchAndPending(&pending_mask_, ~(std::uint32_t{1u} << channel),
+                      std::memory_order_release);
     }
     reply_(context_, channel, result);
   }
@@ -226,6 +227,50 @@ class Mailbox
   void* context_;
   mutable std::atomic<std::uint32_t> pending_mask_{0u};
 
+  // SG2002 C906L 的 mailbox 路径必须保持 LR/SC。RISC-V 上
+  // std::atomic::fetch_or/fetch_and 会下降成 AMO；控制槽 Reply() 一到 AMO
+  // 就会把整板挂死。这里用 CAS 循环显式选择 LR/SC，避免回归。
+  // SG2002 C906L mailbox paths must stay on LR/SC. On RISC-V,
+  // std::atomic::fetch_or/fetch_and lower to AMO, which wedges the board when
+  // the control-slot Reply() runs. CAS loops keep this path on LR/SC.
+  static void FetchOrPending(std::atomic<std::uint32_t>* target,
+                             std::uint32_t bits, std::memory_order order)
+  {
+    std::uint32_t expected = target->load(std::memory_order_relaxed);
+    while (!target->compare_exchange_weak(expected, expected | bits, order,
+                                          std::memory_order_relaxed))
+    {
+    }
+  }
+
+  static void FetchAndPending(std::atomic<std::uint32_t>* target,
+                              std::uint32_t bits, std::memory_order order)
+  {
+    std::uint32_t expected = target->load(std::memory_order_relaxed);
+    while (!target->compare_exchange_weak(expected, expected & bits, order,
+                                          std::memory_order_relaxed))
+    {
+    }
+  }
+
+  [[nodiscard]] bool TakePendingBit(std::uint32_t bit) const
+  {
+    std::uint32_t expected = pending_mask_.load(std::memory_order_relaxed);
+    for (;;)
+    {
+      if ((expected & bit) == 0u)
+      {
+        return false;
+      }
+      if (pending_mask_.compare_exchange_weak(expected, expected & ~bit,
+                                              std::memory_order_acquire,
+                                              std::memory_order_relaxed))
+      {
+        return true;
+      }
+    }
+  }
+
   [[nodiscard]] bool TakePending(uint32_t channel) const
   {
     if (channel >= 32u)
@@ -233,7 +278,7 @@ class Mailbox
       return false;
     }
     const std::uint32_t bit = std::uint32_t{1u} << channel;
-    return (pending_mask_.fetch_and(~bit, std::memory_order_acquire) & bit) != 0u;
+    return TakePendingBit(bit);
   }
 };
 
